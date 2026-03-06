@@ -1,145 +1,63 @@
-# Geminihyena Proxy
+# vertex-tuned-proxy
 
-一个部署在 Linux VPS 上的 Gemini-compatible API proxy。
+把现有的 Gemini `/v1beta` 请求，转发到 Vertex AI 上已经部署好的 tuned endpoint。
 
-它对外提供 Gemini 风格的 `/v1beta` 接口，对内把请求转发到 Google Cloud Vertex AI 上已经微调好的 Gemini 2.5 Flash tuned endpoint。
+这个项目适合这样的场景：你的上游应用已经按 Gemini 的接口格式发请求，但真正想调用的是 Vertex AI 上已经微调并部署好的 Gemini 模型。
 
-## 1. 官方文档结论
+## 项目介绍
 
-下面这些结论都来自 Google 官方文档，时间基准为 2026-03-06：
+- 保留 Gemini 风格的 `/v1beta` 路径，尽量少改上游代码
+- 用本地模型别名映射到 Vertex AI endpoint
+- 用你自己的代理 API Key 控制访问
+- 支持 Docker Compose、systemd 和 Node.js 直接运行
+- 提供 `/healthz` 健康检查，方便接入监控和反向代理
+- 仓库自带 GitHub Actions，可自动构建并发布 Docker 镜像
 
-1. **公有 Gemini API 和 Vertex AI 不是一套资源路径。**
-   公有 Gemini API 走 `generativelanguage.googleapis.com`，常见是 `v1beta/models/{model}:generateContent`，通常用 API Key。
-   Vertex AI 走 `LOCATION-aiplatform.googleapis.com`，Gemini 内容生成接口在 `projects/*/locations/*/publishers/google/models/*` 或 `projects/*/locations/*/endpoints/*` 下。
-
-2. **Vertex AI 上微调后的 Gemini 2.5 Flash 模型，推理时应该调用 tuned endpoint。**
-   Google 在 Vertex AI 的 supervised tuning 文档里说明，调优结果会产出 tuned model，并可部署到 endpoint；推理时应向这个 endpoint 发 `generateContent` 请求，而不是继续拿基础模型名直接调用。
-
-3. **REST 路径格式应使用 endpoint 资源。**
-   本项目按官方 `projects.locations.endpoints.generateContent` / `projects.locations.endpoints.streamGenerateContent` 文档实现，内部目标路径格式为：
-
-   - `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/endpoints/{endpoint}:generateContent`
-   - `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/endpoints/{endpoint}:streamGenerateContent`
-
-4. **Vertex AI 鉴权应该用 Google Cloud access token。**
-   也就是服务账号 JSON 换出来的 OAuth 2.0 Bearer token，作用域使用 `https://www.googleapis.com/auth/cloud-platform`。
-
-5. **`generateContent` 适用于 tuned endpoint。**
-   这是 Vertex AI 官方 REST 参考直接写明的。
-
-6. **`streamGenerateContent` 在官方文档里有一处不完全一致。**
-   Vertex AI 的 REST 参考页列出了 tuned endpoint 的 `streamGenerateContent`。
-   但 Vertex AI 的 endpoint 类型对比页又写到 shared public endpoint 不支持 streaming，而 tuned Gemini model deployment 正是部署在 shared public endpoint 上。
-   所以这个代理做了一个保守兼容策略：
-   - 路由层保留 `/streamGenerateContent`
-   - 模型配置里允许用 `supportsStreaming` 显式开关
-   - 开启时直接透传 Vertex AI 流式接口
-   - 如果你的 tuned endpoint 在当前地区或项目下被 Vertex 拒绝流式，请把 `supportsStreaming` 设为 `false`
-
-## 2. 官方文档链接
-
-- Vertex AI supervised tuning:
-  https://cloud.google.com/vertex-ai/generative-ai/docs/models/gemini-use-supervised-tuning
-- Vertex AI endpoint `generateContent`:
-  https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/projects.locations.endpoints/generateContent
-- Vertex AI endpoint `streamGenerateContent`:
-  https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/projects.locations.endpoints/streamGenerateContent
-- Vertex AI endpoint 类型对比:
-  https://cloud.google.com/vertex-ai/docs/predictions/choose-endpoint-type
-- Gemini API 公有接口文档总览:
-  https://ai.google.dev/gemini-api/docs
-- Gemini API 变更记录（可看到调优迁移到 Vertex AI 的说明）:
-  https://ai.google.dev/gemini-api/docs/changelog
-
-## 3. 兼容策略
-
-这个代理不是“公有 Gemini API 的全量镜像”，而是“面向 Vertex tuned endpoint 的最小兼容层”。
-
-### 已实现
+## 已支持的接口
 
 - `GET /v1beta/models`
-- `POST /v1beta/models/:model:generateContent`
-- `POST /v1beta/models/:model:streamGenerateContent`
+- `POST /v1beta/models/{alias}:generateContent`
+- `POST /v1beta/models/{alias}:streamGenerateContent`
+- `GET /healthz`
 
-### 兼容做法
+## 推荐用法：先用 Docker Compose 跑起来
 
-1. 外部 `:model` 不是 Google 的基础模型名，而是你自己配置的**别名**。
-2. 代理内部把别名映射到 `projects/.../locations/.../endpoints/...`。
-3. `GET /v1beta/models` 返回的是**本地已配置别名列表**，不是 Google 官方全量模型目录。
-4. 请求体尽量直接透传 Gemini / Vertex 通用字段，例如 `contents`、`systemInstruction`、`generationConfig`、`safetySettings`、`tools`。
-5. 外部鉴权支持下面几种写法，方便兼容现有 Gemini SDK 或自定义上游：
-   - `?key=YOUR_PROXY_KEY`
-   - `x-goog-api-key: YOUR_PROXY_KEY`
-   - `x-api-key: YOUR_PROXY_KEY`
-   - `Authorization: Bearer YOUR_PROXY_KEY`
-6. 流式接口默认走 Vertex `streamGenerateContent?alt=sse` 并直接流式转发，不把完整响应读进内存。
+这是最短路径，也是最适合第一次部署的方式。
 
-## 4. 项目结构
+### 第 1 步：准备 3 个文件
 
-```text
-.
-├── config/
-│   └── models.example.json
-├── deploy/
-│   └── systemd/
-│       └── geminihyena-proxy.service
-├── helloagents/
-│   ├── CHANGELOG.md
-│   ├── project.md
-│   ├── wiki/
-│   │   ├── overview.md
-│   │   ├── arch.md
-│   │   ├── api.md
-│   │   ├── data.md
-│   │   └── modules/
-│   │       └── proxy.md
-│   └── history/
-│       ├── index.md
-│       └── 2026-03/
-│           └── 202603061044_vertex_gemini_proxy/
-│               ├── why.md
-│               ├── how.md
-│               └── task.md
-├── src/
-│   ├── routes/
-│   │   └── v1beta.ts
-│   ├── services/
-│   │   ├── api-key-auth.ts
-│   │   ├── google-auth.ts
-│   │   ├── model-registry.ts
-│   │   └── vertex-client.ts
-│   ├── utils/
-│   │   └── model-action.ts
-│   ├── app.ts
-│   ├── config.ts
-│   ├── errors.ts
-│   └── server.ts
-├── tests/
-│   └── model-registry.test.ts
-├── .dockerignore
-├── .env.example
-├── .gitignore
-├── docker-compose.yml
-├── Dockerfile
-├── package-lock.json
-├── package.json
-├── README.md
-└── tsconfig.json
+| 文件 | 作用 | 说明 |
+|------|------|------|
+| `.env` | 代理运行参数 | 可以直接从 `.env.example` 复制 |
+| `config/models.json` | 模型别名映射 | 可以直接从 `config/models.example.json` 复制 |
+| `secrets/service-account.json` | Google Cloud 服务账号 | 不要提交到 Git |
+
+至少需要准备这些信息：
+
+- Vertex AI 的 `project id`
+- tuned endpoint 的完整资源路径
+- 一个可用的服务账号 JSON
+- 一串自己定义的代理 API Key
+
+### 第 2 步：复制模板文件
+
+```bash
+cp .env.example .env
+cp config/models.example.json config/models.json
+mkdir -p secrets
 ```
 
-## 5. 环境变量
+然后把服务账号 JSON 放到：
 
-参考 `.env.example`：
+```text
+secrets/service-account.json
+```
+
+### 第 3 步：改 `.env`
+
+Docker Compose 方式下，大部分默认值都能直接用。你通常只需要先改这几个地方：
 
 ```env
-HOST=0.0.0.0
-PORT=3000
-PUBLISH_PORT=3000
-LOG_LEVEL=info
-TRUST_PROXY=false
-BODY_LIMIT_BYTES=20971520
-REQUEST_TIMEOUT_MS=600000
-VERTEX_API_VERSION=v1
 PROXY_API_KEYS=replace-with-a-long-random-key
 MODEL_CONFIG_PATH=/app/config/models.json
 GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/gcp-service-account.json
@@ -147,15 +65,15 @@ GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/gcp-service-account.json
 
 说明：
 
-- `PROXY_API_KEYS` 支持多个，逗号分隔。
-- `PUBLISH_PORT` 只给 Docker Compose 用，控制 VPS 对外暴露的端口。
-- `MODEL_CONFIG_PATH` 指向模型别名映射文件。
-- `GOOGLE_APPLICATION_CREDENTIALS` 指向服务账号 JSON 文件。
-- 如果你是 systemd 直接跑宿主机进程，请把上面两个路径改成宿主机真实路径，例如 `/etc/geminihyena/models.json`。
+- `PROXY_API_KEYS` 支持多个值，用英文逗号分隔
+- `MODEL_CONFIG_PATH` 和 `GOOGLE_APPLICATION_CREDENTIALS` 在 Docker 里通常不用改
+- 如果不是用 Docker 跑，而是直接在宿主机运行 Node.js，请把这两个路径改成宿主机真实路径
 
-## 6. 模型别名配置
+完整环境变量模板见 [`.env.example`](.env.example)。
 
-创建 `config/models.json`，可以参考 `config/models.example.json`：
+## 模型别名怎么填
+
+编辑 `config/models.json`，把别名映射到你的 tuned endpoint：
 
 ```json
 {
@@ -173,154 +91,89 @@ GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/gcp-service-account.json
 }
 ```
 
-字段说明：
+最关键的 3 个字段：
 
-- `alias`: 对外暴露的 Gemini 风格模型名
-- `endpoint`: Vertex AI tuned endpoint 资源名
-- `supportsStreaming`: 如果你所在地区或当前 endpoint 实际不支持流式，请改成 `false`
+- `alias`：上游实际要传的模型名
+- `endpoint`：Vertex AI tuned endpoint 资源路径
+- `supportsStreaming`：如果你的 endpoint 不能流式返回，就改成 `false`
 
-## 7. 本地运行
+模板文件见 [`config/models.example.json`](config/models.example.json)。
 
-### 方式 A：Node.js 直接运行
+## 启动服务
 
-1. 复制环境变量模板
-   `cp .env.example .env`
-
-2. 把 `.env` 中的路径改成宿主机真实路径，例如：
-   - `MODEL_CONFIG_PATH=/etc/geminihyena/models.json`
-   - `GOOGLE_APPLICATION_CREDENTIALS=/etc/geminihyena/service-account.json`
-
-3. 安装依赖并构建
-
-   ```bash
-   npm ci
-   npm run build
-   npm start
-   ```
-
-### 方式 B：Docker Compose
-
-1. 准备文件
-   - `.env`
-   - `config/models.json`
-   - `secrets/service-account.json`
-
-2. 启动
-
-   ```bash
-   docker compose up -d --build
-   ```
-
-3. 查看日志
-
-   ```bash
-   docker compose logs -f gemini-proxy
-   ```
-
-4. 停止
-
-   ```bash
-   docker compose down
-   ```
-
-## 8. Docker 安全挂载方案
-
-不要把服务账号 JSON 写进镜像，也不要提交到 Git。
-
-本项目推荐这样挂载：
-
-```yaml
-volumes:
-  - ./config/models.json:/app/config/models.json:ro
-  - ./secrets/service-account.json:/run/secrets/gcp-service-account.json:ro
+```bash
+docker compose up -d --build
 ```
 
-这样做的好处：
+查看日志：
 
-- 镜像里不含密钥
-- 换账号文件时不用重建镜像
-- 容器里按只读方式挂载
-
-## 9. 上游容器如何访问代理
-
-如果上游应用和本代理在同一个 `docker-compose.yml` 或同一个 Docker network 里：
-
-- 访问地址写成 `http://gemini-proxy:3000`
-- `gemini-proxy` 就是 Compose 服务名
-
-例如上游应用把原来的 Gemini base URL 改成：
-
-```text
-http://gemini-proxy:3000/v1beta
+```bash
+docker compose logs -f gemini-proxy
 ```
 
-并把原来的 API key 换成你配置的 `PROXY_API_KEYS` 之一。
+停止服务：
 
-## 10. VPS 部署建议
+```bash
+docker compose down
+```
 
-最短路径建议：
+Compose 配置文件见 [`docker-compose.yml`](docker-compose.yml)。
 
-1. VPS 上安装 Docker Engine 和 Docker Compose Plugin
-2. 把仓库放到例如 `/opt/geminihyena`
-3. 在 `config/` 和 `secrets/` 下准备配置文件
-4. 用 `docker compose up -d --build` 启动
-5. 反向代理层再接 Nginx 或 Caddy，做 HTTPS 和访问控制
+## 启动后怎么确认它是好的
 
-如果你不想跑 Docker，也可以用 systemd 直接托管 Node 进程，见 `deploy/systemd/geminihyena-proxy.service`。
+先看健康检查：
 
-## 11. systemd 启动方式
+```bash
+curl http://127.0.0.1:3000/healthz
+```
 
-以下示例假设代码在 `/opt/geminihyena`，配置在 `/etc/geminihyena`：
+正常时会返回类似内容：
 
-1. 构建项目
+```json
+{
+  "status": "ok",
+  "modelCount": 1
+}
+```
 
-   ```bash
-   cd /opt/geminihyena
-   npm ci
-   npm run build
-   ```
-
-2. 准备环境变量文件 `/opt/geminihyena/.env`
-
-   ```env
-   HOST=0.0.0.0
-   PORT=3000
-   LOG_LEVEL=info
-   TRUST_PROXY=true
-   BODY_LIMIT_BYTES=20971520
-   REQUEST_TIMEOUT_MS=600000
-   VERTEX_API_VERSION=v1
-   PROXY_API_KEYS=replace-with-a-long-random-key
-   MODEL_CONFIG_PATH=/etc/geminihyena/models.json
-   GOOGLE_APPLICATION_CREDENTIALS=/etc/geminihyena/service-account.json
-   ```
-
-3. 安装 service 文件
-
-   ```bash
-   sudo cp deploy/systemd/geminihyena-proxy.service /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now geminihyena-proxy
-   ```
-
-4. 查看状态
-
-   ```bash
-   sudo systemctl status geminihyena-proxy
-   sudo journalctl -u geminihyena-proxy -f
-   ```
-
-## 12. 测试命令
-
-### curl
-
-列出模型：
+再看模型列表：
 
 ```bash
 curl "http://127.0.0.1:3000/v1beta/models?key=replace-with-a-long-random-key"
 ```
 
-生成内容：
+如果这里能拿到你配置的别名，说明代理已经能正常读取配置并对外服务。
+
+## 上游应用怎么接这个代理
+
+通常只需要改 3 个地方：
+
+1. 把 base URL 改成你的代理地址，例如 `http://your-host:3000/v1beta`
+2. 把模型名改成你在 `config/models.json` 里写的 `alias`
+3. 把 API Key 改成 `PROXY_API_KEYS` 里配置的任意一个值
+
+如果上游应用和代理在同一个 Docker network 里，可以直接写：
+
+```text
+http://gemini-proxy:3000/v1beta
+```
+
+代理支持这些鉴权写法，方便兼容不同客户端：
+
+- `?key=YOUR_PROXY_KEY`
+- `x-goog-api-key: YOUR_PROXY_KEY`
+- `x-api-key: YOUR_PROXY_KEY`
+- `Authorization: Bearer YOUR_PROXY_KEY`
+
+## 请求示例
+
+### 列出模型
+
+```bash
+curl "http://127.0.0.1:3000/v1beta/models?key=replace-with-a-long-random-key"
+```
+
+### 非流式生成
 
 ```bash
 curl "http://127.0.0.1:3000/v1beta/models/gemini-2.5-flash-tuned:generateContent?key=replace-with-a-long-random-key" \
@@ -337,7 +190,7 @@ curl "http://127.0.0.1:3000/v1beta/models/gemini-2.5-flash-tuned:generateContent
   }'
 ```
 
-流式生成：
+### 流式生成
 
 ```bash
 curl -N "http://127.0.0.1:3000/v1beta/models/gemini-2.5-flash-tuned:streamGenerateContent?alt=sse&key=replace-with-a-long-random-key" \
@@ -354,53 +207,137 @@ curl -N "http://127.0.0.1:3000/v1beta/models/gemini-2.5-flash-tuned:streamGenera
   }'
 ```
 
-### PowerShell `Invoke-RestMethod`
+## 其它部署方式
 
-列出模型：
+### 方式 A：Node.js 直接运行
 
-```powershell
-Invoke-RestMethod `
-  -Method Get `
-  -Uri "http://127.0.0.1:3000/v1beta/models?key=replace-with-a-long-random-key"
+```bash
+npm ci
+npm run build
+npm start
 ```
 
-生成内容：
+这种方式下，请把 `.env` 里的这两个路径改成宿主机真实路径：
 
-```powershell
-$body = @{
-  contents = @(
-    @{
-      role = "user"
-      parts = @(
-        @{ text = "请用三句话介绍这个代理服务。" }
-      )
-    }
-  )
-} | ConvertTo-Json -Depth 20
+- `MODEL_CONFIG_PATH`
+- `GOOGLE_APPLICATION_CREDENTIALS`
 
-Invoke-RestMethod `
-  -Method Post `
-  -Uri "http://127.0.0.1:3000/v1beta/models/gemini-2.5-flash-tuned:generateContent?key=replace-with-a-long-random-key" `
-  -ContentType "application/json" `
-  -Body $body
+### 方式 B：systemd
+
+如果你想把它长期跑在 Linux VPS 上，可以使用仓库里的 systemd 文件：
+
+[`deploy/systemd/geminihyena-proxy.service`](deploy/systemd/geminihyena-proxy.service)
+
+常见做法是：
+
+1. 把代码放到 `/opt/geminihyena`
+2. 把配置文件放到 `/etc/geminihyena`
+3. 用 systemd 托管 Node 进程
+4. 在前面再接 Nginx 或 Caddy 做 HTTPS
+
+## 常用配置说明
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `HOST` | `0.0.0.0` | 监听地址 |
+| `PORT` | `3000` | 容器内监听端口 |
+| `PUBLISH_PORT` | `3000` | Docker Compose 对外暴露端口 |
+| `PROXY_API_KEYS` | 无 | 代理自己的访问密钥，必填 |
+| `MODEL_CONFIG_PATH` | `/app/config/models.json` | 模型配置文件路径 |
+| `GOOGLE_APPLICATION_CREDENTIALS` | `/run/secrets/gcp-service-account.json` | 服务账号 JSON 路径 |
+| `REQUEST_TIMEOUT_MS` | `600000` | 请求 Vertex AI 的超时时间 |
+| `BODY_LIMIT_BYTES` | `20971520` | 请求体大小上限 |
+| `TRUST_PROXY` | `false` | 代理是否信任上游反向代理 |
+
+### `models.json` 字段
+
+| 字段 | 说明 |
+|------|------|
+| `alias` | 对外暴露的模型名 |
+| `endpoint` | Vertex AI tuned endpoint 资源路径 |
+| `displayName` | 模型展示名 |
+| `description` | 模型说明 |
+| `baseModel` | 对应的基础模型名，仅做标识 |
+| `version` | 版本说明 |
+| `supportsStreaming` | 是否允许流式转发 |
+
+## Docker 使用上的注意事项
+
+- 不要把服务账号 JSON 打进镜像
+- 不要把 `secrets/` 提交到 Git
+- 推荐用只读挂载方式注入配置和密钥
+
+`docker-compose.yml` 里已经按这个方式处理：
+
+```yaml
+volumes:
+  - ./config/models.json:/app/config/models.json:ro
+  - ./secrets/service-account.json:/run/secrets/gcp-service-account.json:ro
 ```
 
-流式接口也可以用 `Invoke-RestMethod` 调，但 PowerShell 通常会等完整响应结束后再显示内容，不适合观察实时 SSE。
-如果你要看实时流输出，建议在 PowerShell 里直接用：
+## GitHub Actions
 
-```powershell
-curl.exe -N "http://127.0.0.1:3000/v1beta/models/gemini-2.5-flash-tuned:streamGenerateContent?alt=sse&key=replace-with-a-long-random-key" `
-  -H "Content-Type: application/json" `
-  -d "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"请流式回答：你好。\"}]}]}"
+仓库里包含一个 Docker 构建工作流：
+
+[`docker-build.yml`](.github/workflows/docker-build.yml)
+
+它会在 `push`、`pull_request` 和手动触发时执行，并使用当前仓库里的 `Dockerfile`：
+
+- `pull_request`：只构建，不推送镜像
+- `push`：构建后发布到 `ghcr.io`
+- `workflow_dispatch`：手动触发时也会发布到 `ghcr.io`
+
+默认镜像地址是：
+
+```text
+ghcr.io/<你的 GitHub 用户名或组织名>/<仓库名>
 ```
 
-## 13. 已验证内容
+例如仓库地址如果是 `octo-org/geminihyena`，镜像就会发布到：
+
+```text
+ghcr.io/octo-org/geminihyena
+```
+
+默认标签规则：
+
+- 默认分支会带 `latest`
+- 普通分支会带分支名标签
+- Git tag 会按语义化版本生成标签
+- 每次构建都会带一个提交哈希标签
+
+工作流使用 `GITHUB_TOKEN` 登录 GHCR，所以一般不需要额外配置 Docker 用户名和密码；只要仓库允许 Actions 写入 packages 即可。
+
+## 当前限制
+
+1. 这不是 Google 官方 Gemini API 的全量镜像，只实现了当前代理需要的几个接口。
+2. `/v1beta/models` 返回的是你本地配置的别名，不是 Google 官方全量模型目录。
+3. 流式能力最终仍取决于你的 Vertex AI tuned endpoint 是否真的支持流式返回。
+
+## 为什么这里要用 Vertex endpoint
+
+这个代理不是把请求转给公有 Gemini API，而是转给 Vertex AI 上已经部署好的 tuned endpoint。
+
+原因很简单：
+
+- 公有 Gemini API 和 Vertex AI 不是同一套资源路径
+- Vertex AI 上的微调模型应该按 endpoint 来调用
+- 鉴权方式也不是 API Key，而是 Google Cloud access token
+
+如果你想看官方依据，可以从这里开始：
+
+- Vertex AI supervised tuning:
+  https://cloud.google.com/vertex-ai/generative-ai/docs/models/gemini-use-supervised-tuning
+- Vertex AI endpoint `generateContent`:
+  https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/projects.locations.endpoints/generateContent
+- Vertex AI endpoint `streamGenerateContent`:
+  https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/projects.locations.endpoints/streamGenerateContent
+- Gemini API 文档总览:
+  https://ai.google.dev/gemini-api/docs
+
+## 本地验证过的命令
 
 - `npm run build`
 - `npm test`
-
-## 14. 当前限制
-
-1. 只实现了你要求的 3 个 `/v1beta` 路由。
-2. `/v1beta/models` 返回的是本地别名，不是 Google 官方模型总表。
-3. 流式能力是否可用，最终仍取决于你当前 Vertex tuned endpoint 的实际能力和 Google 侧限制。
