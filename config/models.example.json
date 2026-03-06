@@ -1,0 +1,13 @@
+{
+  "models": [
+    {
+      "alias": "gemini-2.5-flash-tuned",
+      "endpoint": "projects/YOUR_PROJECT_ID/locations/us-central1/endpoints/YOUR_TUNED_ENDPOINT_ID",
+      "displayName": "Gemini 2.5 Flash Tuned",
+      "description": "Vertex AI tuned Gemini 2.5 Flash endpoint alias exposed by this proxy.",
+      "baseModel": "gemini-2.5-flash",
+      "version": "vertex-tuned",
+      "supportsStreaming": true
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+coverage/
+npm-debug.log*
+config/models.json
+secrets/
+helloagents/

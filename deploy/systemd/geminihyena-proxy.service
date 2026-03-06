@@ -1,0 +1,22 @@
+[Unit]
+Description=Geminihyena Vertex AI Proxy
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/geminihyena
+EnvironmentFile=/opt/geminihyena/.env
+ExecStart=/usr/bin/node /opt/geminihyena/dist/src/server.js
+Restart=always
+RestartSec=5
+User=gemini
+Group=gemini
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadOnlyPaths=/etc/geminihyena
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
